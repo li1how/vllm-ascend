@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 from vllm.config import VllmConfig
@@ -31,9 +31,6 @@ from vllm_ascend.worker.v2.aclgraph_utils import (
     model_capture_wrapper,
 )
 from vllm_ascend.worker.v2.utils import communicator_switch
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 
 def get_draft_prefill_cudagraph_mode(vllm_config: VllmConfig, cudagraph_mode: CUDAGraphMode) -> CUDAGraphMode:
@@ -129,18 +126,11 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
         progress_bar_desc: str = "Capturing CUDA graphs",
-        pcp_manager: "PCPManager | None" = None,
     ) -> None:
-        """Capture ACL graphs for autoregressive speculative decoding.
-
-        Draft prefill reuses the target's PCP-local metadata at runtime, so
-        its capture stages the dummy through ``pcp_manager`` like the target
-        capture does. TODO: drop once upstream SpeculatorCudaGraphManager
-        forwards ``pcp_manager`` to ``prepare_inputs_to_capture``.
-        """
+        """Capture ACL graphs for autoregressive speculative decoding."""
 
         with communicator_switch(), model_capture_wrapper(self.speculator, self.is_draft_model_prefill):
-            if not self.is_draft_model_prefill and self.speculator.supports_decode_metadata_update:
+            if self.is_draft_model_prefill or self.speculator.supports_decode_metadata_update:
                 super().capture(
                     forward_fn,
                     model_state,
@@ -149,10 +139,14 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     attn_groups,
                     kv_cache_config,
                     progress_bar_desc=progress_bar_desc,
-                    specialize_spec_tokens=self.speculator.speculative_config.uses_dynamic_speculative_decoding(),
+                    specialize_spec_tokens=(
+                        not self.is_draft_model_prefill
+                        and self.speculator.speculative_config.uses_dynamic_speculative_decoding()
+                    ),
                 )
                 return
 
+            # Only merged multi-step decode needs Ascend's custom forward signature.
             def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool = False):
                 num_tokens = desc.num_tokens
                 num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
@@ -161,7 +155,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     if self.dp_size > 1
                     else None
                 )
-                attn_metadata, slot_mappings = prepare_inputs_to_capture(
+                prepare_inputs_to_capture(
                     num_reqs,
                     num_tokens,
                     model_state,
@@ -174,12 +168,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     # by bounding the dummy query length to the capture
                     # descriptor.
                     max_query_len=desc.max_query_len or desc.uniform_token_count,
-                    pcp_manager=pcp_manager,
                 )
-                if self.is_draft_model_prefill:
-                    return lambda cg_mode: forward_fn(
-                        num_reqs, num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cg_mode
-                    )
                 seq_lens_cpu_upper_bound = input_buffers.seq_lens_cpu[:num_reqs]
                 # The parent now passes FULL while recording a full graph.
                 # Record the draft steps directly; FULL on this descriptor

@@ -127,8 +127,7 @@ class AscendPCPManager(PCPManager):
     _pad_slot_id: torch.Tensor
     # The runner's global input buffers, which back global graph metadata.
     global_input_buffers: AscendInputBuffers | None = None
-    # Draft-only attention layers; metadata built only for them runs replicated.
-    _draft_layer_names: frozenset[str] = frozenset()
+    _global_dummy_input_buffers: AscendInputBuffers | None = None
     # MTP/Eagle3 shard draft prefill. DFlash and its subclasses use the global batch.
     _is_draft_prefill_sharded: bool = False
     # The batch restore_for_sampling handed to sampling and the speculator.
@@ -218,15 +217,27 @@ class AscendPCPManager(PCPManager):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.global_input_buffers = global_input_buffers
+        self._global_dummy_input_buffers = None
 
     def set_speculator(self, speculator: "DraftModelSpeculator") -> None:
         """Only target-dependent AR drafts consume the local prefill batch."""
         from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import TargetDependentARSpeculator
 
-        self._draft_layer_names = frozenset(speculator.draft_attn_layer_names)
         # Match the caller of PCPManager.prepare_draft_prefill. Physical PCP
         # size is shared by all drafts and says nothing about their aux rows.
         self._is_draft_prefill_sharded = isinstance(speculator, TargetDependentARSpeculator)
+        # Draft prefill capture reuses the runner's input buffers. Give the
+        # target's global Mamba dummy batch separate storage across captures.
+        buffers = self.global_input_buffers
+        if (
+            self._is_draft_prefill_sharded
+            and self.shard_decode_requests
+            and buffers is not None
+            and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+        ):
+            self._global_dummy_input_buffers = AscendInputBuffers(
+                buffers.max_num_reqs, buffers.max_num_tokens, buffers.device
+            )
 
     # TODO(vllm-project/vllm#69512): Remove the local short-prefill
     # classification, dispatch sizing, and PCP partitioning overrides
@@ -699,24 +710,6 @@ class AscendPCPManager(PCPManager):
             input_buffers.is_padding[:num_tokens].copy_(self._draft_is_padding_stash[:num_tokens])
         return super().restore_draft_prefill(last_hidden_states, hidden_states)
 
-    # TODO(vllm-project/vllm#65643): Once all supported vLLM versions mark
-    # PCP capture and profiling batches, use `input_batch.pcp is not None` in
-    # both default and hybrid model states. Remove this method and the
-    # _draft_layer_names field populated by set_speculator().
-    def is_target_attn_groups(self, attn_groups: list[list[AttentionGroup]]) -> bool:
-        """Whether the groups contain a target layer and so need a PCP context.
-
-        Target forwards and the sharded draft prefill use the target groups
-        (possibly filtered, e.g. for profiling). Draft decode runs replicated
-        on the global batch with its own draft-only groups.
-        """
-        return any(
-            layer_name not in self._draft_layer_names
-            for groups in attn_groups
-            for group in groups
-            for layer_name in group.layer_names
-        )
-
     def refresh_gathered_slot_mappings(self, slot_mappings: torch.Tensor) -> None:
         """Publish updated global slots in the original rank-major PCP layout."""
         assert self._global_batch is not None
@@ -744,7 +737,7 @@ class AscendPCPManager(PCPManager):
         global_batch = AscendInputBatch.make_dummy(
             num_reqs,
             num_tokens,
-            self.global_input_buffers,
+            self._global_dummy_input_buffers or self.global_input_buffers,
             max_query_len=query_len,
         )
         # make_dummy refreshes the shared RoPE tables from the global

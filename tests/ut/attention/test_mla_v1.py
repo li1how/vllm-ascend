@@ -1249,6 +1249,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         # A decode, a converted cached tail, and a genuine prefill fragment
         # all have the same rank-local query length.
         batch = SimpleNamespace(
+            pcp=object(),
             num_reqs=3,
             num_tokens=3,
             num_tokens_after_padding=3,
@@ -1278,7 +1279,6 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         state.model_config = SimpleNamespace(max_model_len=65)
         state.kvpp_runtime = None
         state.pcp_manager = SimpleNamespace(
-            is_target_attn_groups=lambda _: True,
             build_attention_context=lambda *_: pcp_context,
         )
         state.device_metadata = None

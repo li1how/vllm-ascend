@@ -317,25 +317,27 @@ def test_fused_decode_capture_and_replay_delegate_to_upstream():
 
 @pytest.mark.parametrize("warmup", [False, True])
 @pytest.mark.parametrize("verification_width", [3, 0])
-def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup, verification_width):
-    """Draft prefill capture stages PCP metadata before invoking its forward."""
+def test_capture_draft_prefill_uses_upstream_forward(warmup, verification_width):
+    """Prefill uses the upstream forward signature even when verification is disabled."""
     query_len = verification_width + 1
     num_tokens = 2 * query_len
     config = _graph_config()
     config.parallel_config.data_parallel_size = 1
+    config.num_spec_tokens_for_verification = verification_width
     with patch.object(SpeculatorCudaGraphManager, "__init__", _parent_init):
         manager = AutoRegressiveAclGraphManager(
             config, torch.device("cpu"), CUDAGraphMode.FULL, is_draft_model_prefill=True, **_query_shape(query_len)
         )
     manager.speculator = object()
+    manager.decode_query_len = query_len
     manager.max_num_reqs = 4
     manager.vllm_config = config
     forward_fn = MagicMock()
     model_state, input_buffers, block_tables, kv_cache_config = (object() for _ in range(4))
     attn_groups: Any = object()
-    pcp_manager = MagicMock()
     metadata, slots = {"draft": object()}, object()
-    desc = SimpleNamespace(
+    mode = CUDAGraphMode.NONE if warmup else CUDAGraphMode.FULL
+    desc = cudagraph_utils.BatchExecutionDescriptor(
         num_tokens=num_tokens,
         num_reqs=2,
         cg_mode=CUDAGraphMode.FULL,
@@ -345,7 +347,7 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup, veri
 
     def capture_side_effect(manager_arg, create_forward_fn, progress_bar_desc=None):
         assert manager_arg is manager
-        create_forward_fn(desc, warmup)(CUDAGraphMode.FULL)
+        create_forward_fn(desc)(mode)
 
     with (
         patch(
@@ -357,17 +359,12 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup, veri
             return_value=nullcontext(),
         ),
         patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.prepare_inputs_to_capture",
+            "vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils.prepare_inputs_to_capture",
             return_value=(metadata, slots),
         ) as prepare_inputs,
-        patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.CudaGraphManager.capture",
-            side_effect=capture_side_effect,
-        ),
+        patch.object(CudaGraphManager, "capture", autospec=True, side_effect=capture_side_effect),
     ):
-        manager.capture(
-            forward_fn, model_state, input_buffers, block_tables, attn_groups, kv_cache_config, pcp_manager=pcp_manager
-        )
+        manager.capture(forward_fn, model_state, input_buffers, block_tables, attn_groups, kv_cache_config)
     prepare_inputs.assert_called_once_with(
         2,
         num_tokens,
@@ -378,9 +375,9 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup, veri
         kv_cache_config,
         full_cudagraph=True,
         max_query_len=query_len,
-        pcp_manager=pcp_manager,
+        slot_mappings_buffer=None,
     )
-    forward_fn.assert_called_once_with(2, num_tokens, metadata, slots, None, CUDAGraphMode.FULL)
+    forward_fn.assert_called_once_with(2, num_tokens, metadata, slots, None, mode)
 
 
 def test_capture_draft_decode_prepares_inputs_and_runs_forward():
@@ -431,7 +428,6 @@ def test_capture_draft_decode_prepares_inputs_and_runs_forward():
 
     expected_capture_kwargs: dict[str, Any] = {"full_cudagraph": True}
     expected_capture_kwargs["max_query_len"] = None
-    expected_capture_kwargs["pcp_manager"] = None
     prepare_inputs.assert_called_once_with(
         3,
         4,

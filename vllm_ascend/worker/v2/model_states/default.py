@@ -589,7 +589,7 @@ class AscendModelState(DefaultModelState):
         # A draft-only forward uses the restored batch even when it shares
         # the target's PCP manager. Resolve its layout once, as in hybrid attention.
         pcp_context = None
-        if self.pcp_manager is not None and self.pcp_manager.is_target_attn_groups(attn_groups):
+        if self.pcp_manager is not None and input_batch.pcp is not None:
             pcp_context = self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
 
         # TODO: Remove the PIECEWISE dummy condition once the common metadata

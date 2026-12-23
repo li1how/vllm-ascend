@@ -2404,7 +2404,6 @@ def test_mrv2_builds_shared_dsa_metadata_for_each_execution_mode(
     pcp_manager = (
         SimpleNamespace(
             build_attention_context=MagicMock(return_value=pcp_context),
-            is_target_attn_groups=MagicMock(return_value=True),
         )
         if pcp_context is not None
         else None
@@ -2440,6 +2439,7 @@ def test_mrv2_builds_shared_dsa_metadata_for_each_execution_mode(
         )
         model_state.pcp_manager = pcp_manager
         input_batch = SimpleNamespace(
+            pcp=object() if pcp_size > 1 else None,
             num_reqs=2,
             num_reqs_after_padding=4,
             num_tokens=5,

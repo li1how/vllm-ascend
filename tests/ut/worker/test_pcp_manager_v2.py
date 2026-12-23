@@ -1407,20 +1407,25 @@ def test_prepare_draft_prefill_accepts_unpadded_sampling_batch(use_sampling_batc
     parent.assert_called_once_with(expected, input_ids)
 
 
-def test_is_target_attn_groups_excludes_draft_only_groups() -> None:
-    manager = _hook_manager()
-    group = lambda *names: SimpleNamespace(layer_names=list(names))  # noqa: E731
-    # Before a speculator is set, every group is a target group.
-    assert manager.is_target_attn_groups([[group("mtp.layers.0")]])
-    speculator = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
-    speculator.draft_attn_layer_names = {"mtp.layers.0"}
-    speculator.vllm_config = manager.vllm_config
-    manager.set_speculator(speculator)
-    # Target forwards and draft prefill capture use (possibly filtered) target groups.
-    assert manager.is_target_attn_groups([[group("model.layers.0", "mtp.layers.0")], [group("model.layers.1")]])
-    assert manager.is_target_attn_groups([[group("model.layers.1")]])
-    # Draft decode metadata covers draft-only layers on the global batch.
-    assert not manager.is_target_attn_groups([[group("mtp.layers.0")]])
+def test_draft_prefill_dummy_preserves_target_global_metadata() -> None:
+    """Draft dummy writes may overlap reads from the last target graph."""
+    device = torch.device("cpu")
+    manager = AscendPCPManager(2, 0, device, shard_decode_requests=True, max_num_reqs=4, max_num_tokens=16)
+    runner = AscendInputBuffers(4, 16, device)
+    manager.set_runner_state(_make_pcp_config(CUDAGraphMode.PIECEWISE), None, runner)
+    manager.set_speculator(AscendMTPSpeculator.__new__(AscendMTPSpeculator))
+    manager._block_tables = SimpleNamespace(get_dummy_block_tables=lambda num_reqs: ())
+    manager._global_batch_slot_mappings = torch.zeros((1, 16), dtype=torch.int64)
+    with (
+        patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
+        patch("vllm_ascend.worker.v2.pcp_manager.update_cos_sin"),
+    ):
+        local = AscendInputBatch.make_dummy(2, 2, manager.input_buffers)
+        target = manager._build_sharded_dummy_attention_context(local, query_len=1).global_batch
+        draft = AscendInputBatch.make_dummy(4, 16, runner)
+
+    assert target.query_start_loc[2] == 2 and draft.query_start_loc[2] == 8
+    assert target.seq_lens[0] == 1 and draft.seq_lens[0] == 4
 
 
 def _get_draft_input_buffers(manager, buffers, num_tokens):
@@ -1512,31 +1517,30 @@ def test_sharded_draft_prefill_handoff_across_pcp_ranks() -> None:
     [(2, 2), (1, 3)],
     ids=["pcp2_dcp2_replicated", "pcp2_dcp1_nonuniform_dummy"],
 )
-def test_draft_prefill_capture_accepts_draft_slot_mappings(dcp_size: int, num_reqs: int):
-    """Draft-prefill capture stages its dummy through the PCP manager.
-
-    The capture builds a target-group PCP context. Without the manager its
-    slots would come from BlockTables as [G, T], which the dummy context
-    path (replicated DCP>1 decode, or a non-uniform PIECEWISE dummy) views
-    as [G, PCP, T] and fails on.
-    """
+def test_draft_prefill_capture_uses_runner_slot_mappings(dcp_size: int, num_reqs: int):
+    """The unpartitioned draft dummy uses [G, T] slots even with target attention groups."""
     vllm_config = _make_pcp_config(CUDAGraphMode.PIECEWISE, speculative_config=SimpleNamespace(method="mtp"))
     vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    vllm_config.model_config.max_model_len = 128
     manager = _make_factory_pcp_manager(vllm_config, 0, batch_capacity=16)
-    manager._draft_layer_names = frozenset({"draft.attn"})
-    manager._local_block_tables = (torch.full((8, 4), 7, dtype=torch.int32),)
-    manager._gathered_kv_slot_mappings = torch.full((1, 32), 5, dtype=torch.int64)
     state = AscendModelState.__new__(AscendModelState)
+    state.vllm_config = vllm_config
+    state.model_config = vllm_config.model_config
     state.pcp_manager = manager
-    state.prepare_attn = lambda batch, _mode, tables, slots, groups, _kv, for_capture: (
-        manager.build_attention_context(batch, tables, slots) if manager.is_target_attn_groups(groups) else None
-    )
+    state.decoder_replay = None
+    state.kvpp_runtime = None
     target_attn_groups = [[SimpleNamespace(layer_names=["target.attn"])]]
     target_input_buffers = AscendInputBuffers(max_num_reqs=4, max_num_tokens=16, device=torch.device("cpu"))
-    # The runner's BlockTables would hand out [G, T] dummy slots.
-    block_tables = SimpleNamespace(cp_size=1, get_dummy_block_tables=MagicMock(), get_dummy_slot_mappings=MagicMock())
+    tables = (torch.zeros((num_reqs, 4), dtype=torch.int32),)
+    slots = torch.full((1, 8), -1, dtype=torch.int64)
+    block_tables = SimpleNamespace(
+        cp_size=1,
+        get_dummy_block_tables=MagicMock(return_value=tables),
+        get_dummy_slot_mappings=MagicMock(return_value=slots),
+    )
     graph_manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
     graph_manager.is_draft_model_prefill = True
+    graph_manager.decode_query_len = 4
     graph_manager.speculator = None
     graph_manager.max_num_reqs = 4
     graph_manager.vllm_config = vllm_config
@@ -1544,14 +1548,16 @@ def test_draft_prefill_capture_accepts_draft_slot_mappings(dcp_size: int, num_re
     desc = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 8, num_reqs)
 
     def capture_one(self, create_forward_fn, progress_bar_desc):
-        create_forward_fn(desc, False)(CUDAGraphMode.PIECEWISE)
+        create_forward_fn(desc)(CUDAGraphMode.PIECEWISE)
 
     with (
         patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
         patch.object(aclgraph_module, "communicator_switch", nullcontext),
         patch.object(aclgraph_module, "model_capture_wrapper", lambda *_: nullcontext()),
         patch.object(aclgraph_module.CudaGraphManager, "capture", capture_one),
+        patch.object(cudagraph_utils, "InputBatch", AscendInputBatch),
         patch.object(cudagraph_utils, "build_slot_mappings_by_layer", side_effect=lambda slots, _: slots),
+        patch("vllm_ascend.worker.v2.model_states.default.build_attn_metadata", return_value={}) as build,
     ):
         graph_manager.capture(
             forward_fn,
@@ -1560,21 +1566,16 @@ def test_draft_prefill_capture_accepts_draft_slot_mappings(dcp_size: int, num_re
             block_tables,
             target_attn_groups,
             None,
-            pcp_manager=manager,
         )
 
-    block_tables.get_dummy_slot_mappings.assert_not_called()
-    block_tables.get_dummy_block_tables.assert_not_called()
-    num_reqs_arg, num_tokens_arg, context, slot_mappings, num_tokens_across_dp, cg_mode = forward_fn.call_args.args
-    assert (num_reqs_arg, num_tokens_arg, num_tokens_across_dp, cg_mode) == (
-        num_reqs,
-        8,
-        None,
-        CUDAGraphMode.PIECEWISE,
-    )
-    assert slot_mappings.shape == (1, 16)
-    assert context.global_slot_mappings.shape == (1, 8)
-    assert context.global_block_tables[0].data_ptr() == manager._local_block_tables[0].data_ptr()
+    block_tables.get_dummy_slot_mappings.assert_called_once_with(8)
+    block_tables.get_dummy_block_tables.assert_called_once_with(num_reqs)
+    kwargs = build.call_args.kwargs
+    assert kwargs["pcp_context"] is None
+    assert kwargs["query_start_loc_gpu"].data_ptr() == target_input_buffers.query_start_loc.data_ptr()
+    assert kwargs["block_tables"] is tables
+    assert kwargs["slot_mappings"] is slots
+    forward_fn.assert_called_once_with(num_reqs, 8, build.return_value, slots, None, CUDAGraphMode.PIECEWISE)
 
 
 @pytest.mark.parametrize("kernel_block_size", [128, 640])

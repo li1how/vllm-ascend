@@ -433,7 +433,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._decoder_replay_common_metadata = {}
         pcp_manager = getattr(self, "pcp_manager", None)
         pcp_context = None
-        if pcp_manager is not None and self._uses_global_mamba_pcp() and pcp_manager.is_target_attn_groups(attn_groups):
+        if pcp_manager is not None and self._uses_global_mamba_pcp() and input_batch.pcp is not None:
             pcp_context = pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
 
         def build_metadata(**kwargs):

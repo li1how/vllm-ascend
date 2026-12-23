@@ -571,6 +571,8 @@ def test_pcp_draft_counts_only_apply_to_global_mamba(mock_build_attn_metadata, r
             attn_state=None,
         )
 
+    local_batch = batch(rows, scheduled)
+    local_batch.pcp = object()
     global_batch = batch([0, 1], [3, 64 if drafts[1] == 0 else 2])
     context = SimpleNamespace(global_batch=global_batch, global_block_tables=(), global_slot_mappings=None)
     state = _MetadataState(
@@ -579,9 +581,7 @@ def test_pcp_draft_counts_only_apply_to_global_mamba(mock_build_attn_metadata, r
             num_scheduled_spec_tokens=2,
             parallel_config=SimpleNamespace(),
         ),
-        pcp_manager=SimpleNamespace(
-            is_target_attn_groups=MagicMock(return_value=True), build_attention_context=MagicMock(return_value=context)
-        ),
+        pcp_manager=SimpleNamespace(build_attention_context=MagicMock(return_value=context)),
         num_accepted_tokens_gpu=torch.tensor([1, 2]),
         max_model_len=1024,
         recoverssm=None,
@@ -590,7 +590,7 @@ def test_pcp_draft_counts_only_apply_to_global_mamba(mock_build_attn_metadata, r
     )
     groups = [[SimpleNamespace(kv_cache_spec=object())], [_group(_mamba_spec())]]
     AscendMambaHybridModelState.prepare_attn(
-        state, batch(rows, scheduled), CUDAGraphMode.NONE, (), torch.empty(0), groups, MagicMock()
+        state, local_batch, CUDAGraphMode.NONE, (), torch.empty(0), groups, MagicMock()
     )
     local, global_ = [call.kwargs["model_specific_attn_metadata"] for call in mock_build_attn_metadata.call_args_list]
     assert local.num_decode_draft_tokens_cpu is None
@@ -599,8 +599,8 @@ def test_pcp_draft_counts_only_apply_to_global_mamba(mock_build_attn_metadata, r
     assert global_.num_accepted_tokens.tolist() == [1, 2]
 
 
-@pytest.mark.parametrize("is_target", [False, True])
-def test_kimi_pcp_metadata_respects_target_and_draft_groups(is_target):
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_kimi_pcp_metadata_uses_batch_partition_marker(partitioned):
     context = SimpleNamespace(global_batch=object(), global_block_tables=object(), global_slot_mappings=object())
     state = _MetadataState(
         vllm_config=SimpleNamespace(
@@ -609,7 +609,6 @@ def test_kimi_pcp_metadata_respects_target_and_draft_groups(is_target):
             )
         ),
         pcp_manager=SimpleNamespace(
-            is_target_attn_groups=MagicMock(return_value=is_target),
             build_attention_context=MagicMock(return_value=context),
         ),
         device_metadata=None,
@@ -617,11 +616,12 @@ def test_kimi_pcp_metadata_respects_target_and_draft_groups(is_target):
     )
     mamba_group = _group(_mamba_spec())
     sfa_group = SimpleNamespace(kv_cache_spec=object())
-    local_batch, blocks, slots = object(), object(), object()
+    local_batch = SimpleNamespace(pcp=object() if partitioned else None)
+    blocks, slots = object(), object()
     with patch.object(
         AscendMambaHybridModelState,
         "_build_attn_metadata_for_batch",
-        side_effect=[{"sfa": "local"}, {"kda": "global"}] if is_target else [{"draft": "global"}],
+        side_effect=[{"sfa": "local"}, {"kda": "global"}] if partitioned else [{"draft": "global"}],
     ) as build:
         result = AscendMambaHybridModelState.prepare_attn(
             state,
@@ -632,8 +632,7 @@ def test_kimi_pcp_metadata_respects_target_and_draft_groups(is_target):
             [[sfa_group], [mamba_group]],
             MagicMock(),
         )
-    state.pcp_manager.is_target_attn_groups.assert_called_once_with([[sfa_group], [mamba_group]])
-    if not is_target:
+    if not partitioned:
         state.pcp_manager.build_attention_context.assert_not_called()
         assert result == {"draft": "global"}
         build.assert_called_once()
@@ -673,7 +672,7 @@ def test_pcp_builds_metadata_in_one_device_lifecycle(graph_mode, for_capture, is
         take_device_metadata_tasks=MagicMock(return_value=(task,)),
     )
     groups = [[_group(object(), provider)], [_group(_mamba_spec(), provider, group_id=1)]]
-    local_batch = SimpleNamespace(is_dummy=is_dummy)
+    local_batch = SimpleNamespace(is_dummy=is_dummy, pcp=object())
     use_global_mamba = not is_dummy or is_decode_sharded
     context = SimpleNamespace(
         global_batch=object() if use_global_mamba else local_batch,
@@ -687,7 +686,6 @@ def test_pcp_builds_metadata_in_one_device_lifecycle(graph_mode, for_capture, is
             )
         ),
         pcp_manager=SimpleNamespace(
-            is_target_attn_groups=MagicMock(return_value=True),
             build_attention_context=MagicMock(return_value=context),
         ),
         device_metadata=owner,
@@ -789,7 +787,7 @@ def test_mamba_padding_is_independent_of_pcp_context(
 @pytest.mark.parametrize("for_capture", [False, True])
 @pytest.mark.parametrize("is_dummy", [False, True])
 def test_glm_kpool_pcp_builds_mamba_metadata_from_global_requests(recover, for_capture, is_dummy):
-    local_batch = SimpleNamespace(is_dummy=is_dummy)
+    local_batch = SimpleNamespace(is_dummy=is_dummy, pcp=object())
     global_batch = SimpleNamespace(num_reqs=1)
     pcp_context = SimpleNamespace(
         global_batch=global_batch,
@@ -798,7 +796,6 @@ def test_glm_kpool_pcp_builds_mamba_metadata_from_global_requests(recover, for_c
     )
     pcp_manager = SimpleNamespace(
         shard_decode_requests=True,
-        is_target_attn_groups=MagicMock(return_value=True),
         build_attention_context=MagicMock(return_value=pcp_context),
     )
     state = object.__new__(AscendMambaHybridModelState)
@@ -827,7 +824,7 @@ def test_glm_kpool_pcp_builds_mamba_metadata_from_global_requests(recover, for_c
             for_capture=for_capture,
         )
 
-    pcp_manager.is_target_attn_groups.assert_called_once_with(attn_groups)
+    pcp_manager.build_attention_context.assert_called_once_with(local_batch, ("local_table",), "local_slots")
     assert metadata == {"sfa": local_metadata["sfa"], "linear_attn": mamba_metadata}
     assert mamba_metadata.pcp_context is pcp_context
     if recover:
